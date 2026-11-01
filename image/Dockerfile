@@ -9,10 +9,14 @@
 #   docker pull python:3.13-slim-bookworm
 #   docker image inspect python:3.13-slim-bookworm --format '{{index .RepoDigests 0}}'
 #
+# Re-pinned 2026-10-31: Python 3.13.15 built 2026-08-25, to 3.13.18 built 2026-10-28.
+# The rebuild also carries two months of bookworm package updates in the layers below
+# the apt line, which is where a frozen digest actually costs you.
+#
 # This interpreter does not constrain your projects: uv manages a per-project Python and
 # virtualenv of its own on the home volume (see UV_PROJECT_ENVIRONMENT below). It serves
 # ad-hoc scripting only, so it need only be current.
-FROM python:3.13-slim-bookworm@sha256:cbd229d7b9bd041012af758ce5ffd807a6518d76493ce9035d208f1db9ceff1e
+FROM python:3.13-slim-bookworm@sha256:281d39ff02e3b389401586134ff9e6572954687822a58055ec07a60ded4e0b7f
 
 # Debian slim sets no locale, leaving LC_CTYPE=POSIX. tmux then treats bytes as
 # single-byte and mangles multi-byte UTF-8, so box-drawing and block characters in agent
@@ -33,9 +37,9 @@ RUN apt-get update \
 
 # Node only because agent harnesses ship on npm. A pinned layer rather than an apt repo
 # or a live installer. Copied selectively: all of /usr/local would clobber Python, which
-# also lives there.
-COPY --from=node:22-bookworm-slim@sha256:83f487e0a63425e5b4d146fb5e5be574bcbe1b7b843d3ebafdd95eaf7767a7e5 /usr/local/bin/node /usr/local/bin/node
-COPY --from=node:22-bookworm-slim@sha256:83f487e0a63425e5b4d146fb5e5be574bcbe1b7b843d3ebafdd95eaf7767a7e5 /usr/local/lib/node_modules /usr/local/lib/node_modules
+# also lives there. Re-pinned 2026-10-31: 22.23.2 to 22.23.4.
+COPY --from=node:22-bookworm-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:22-bookworm-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 
@@ -54,14 +58,27 @@ COPY --from=ghcr.io/astral-sh/uv:0.8.13@sha256:4de5495181a281bc744845b9579acf7b2
 ENV UV_PROJECT_ENVIRONMENT=/home/dev/.venv
 
 # Which harnesses the image contains. Space-separated npm packages:
-#   agent -Build -BuildArg "HARNESSES=@anthropic-ai/claude-code opencode-ai"
+#   agent -Build -BuildArg "HARNESSES=@anthropic-ai/claude-code@2.1.316 opencode-ai"
 #
 # Installed as root so the agent cannot update itself, and so `docker history` shows
 # exactly what went in. That matters: harnesses have shipped RCE bugs.
 #
+# Version-pinned for the reason every layer above is digest-pinned, plus one specific
+# to this layer: nothing in `agent -Build` passes --no-cache or --pull, so while this
+# string is unchanged Docker reuses the cached install. Left floating, a rebuild
+# reinstalls nothing and still reports success. Bumping the version is what invalidates
+# the layer, so the pin is the refresh mechanism, not an obstacle to it. Re-pin with:
+#   npm view @anthropic-ai/claude-code version
+# Verified live 2026-10-31: unpinned, this layer had served 2.1.258 from 2026-09-02
+# through every rebuild since, across four high-severity upstream advisories.
+#
+# A pin is also a ceiling. Support for a newly released model ships in a new harness
+# version, so a model that postdates this pin needs a bump here before a session can
+# select it.
+#
 # The firewall's built-in allowlist names Anthropic endpoints only; a harness using
 # another provider needs that host in its project .vestibule/allowed-domains.txt.
-ARG HARNESSES="@anthropic-ai/claude-code"
+ARG HARNESSES="@anthropic-ai/claude-code@2.1.316"
 RUN npm install -g ${HARNESSES} && npm cache clean --force
 
 COPY init-firewall.sh /usr/local/bin/init-firewall.sh
