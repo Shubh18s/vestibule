@@ -227,33 +227,18 @@ Python bump. The firewall checks cover the resulting regression surface.
 
 ## 12. Single-dash harness flags collide with parameter binding
 
-```powershell
-agent bash -c 'echo hi'
-# Parameter cannot be processed because the parameter name 'c' is ambiguous.
-# Possible matches include: -Cpus -ContextDir -Command.
-```
+Fixed. `agent` is now a plain function with no param block, so PowerShell's binder never
+sees the harness's flags. `Split-AgentArgs` takes the launcher's flags from the front by
+exact name and passes everything from the first non-flag on as the command, and
+`Start-AgentSession` binds them by hashtable splat. `Start-AgentSession` takes the
+command only as a named `-Command`, so a direct call cannot hit the binder either.
+Neither option considered here was needed: `--%` would have changed quoting for the
+whole line, and renaming could never cover flags a harness has not shipped yet.
 
-PowerShell resolves parameter names before `ValueFromRemainingArguments` collects what is
-left, so a single-dash flag intended for the harness is matched against `agent`'s own
-parameters first. `PositionalBinding = $false` does not help: it governs positional
-binding, not named binding.
-
-Double-dash flags are unaffected, so `agent claude --resume` and
-`agent claude --dangerously-skip-permissions` pass through intact. The gap is short
-flags, where `bash -c` and `sh -c` are the common cases.
-
-`agent -Command bash,'-c','echo hi'` works today. A real fix means either the `--%`
-stop-parsing token, which changes how the rest of the line is quoted, or renaming
-parameters until no short flag is ambiguous, which cannot cover flags a harness has not
-shipped yet.
-
-Evidence that renaming is the losing option: adding `-Settings` on 2026-08-31 made `-S`
-ambiguous, where it had resolved uniquely to `-SkipVerify` before. Nothing common passes
-`-S` to a harness, so the practical cost was nil, but the direction is one-way. Every
-parameter `agent` gains shrinks the space of unambiguous short flags, and the set of
-flags to stay clear of is defined by harnesses that have not shipped yet. Renaming can
-only ever be correct for the parameters and harnesses that exist on the day it is done.
-That leaves `--%`.
+The same binder had a quieter failure than the ambiguous `-c`. `-p` is a unique prefix
+of the common parameter `-PipelineVariable`, so `agent claude -p "a prompt"` raised no
+error. The workaround `agent -Command bash,'-c','echo hi'` is now refused as an unknown
+flag; the plain form works.
 
 ## 13. One container per project
 

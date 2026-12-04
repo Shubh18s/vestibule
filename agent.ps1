@@ -166,9 +166,188 @@ function Get-AgentScopeRefusal {
 
 
 function agent {
-    # PositionalBinding = $false is required: with it enabled, `agent claude` binds
-    # 'claude' to -Image, finds no such image and rebuilds under that tag instead of
-    # running the agent. Disabled, unmatched arguments fall through to $Command.
+    # The entry point, and deliberately a plain function with no param block. An
+    # advanced function hands every token that looks like a parameter name to the
+    # binder, wherever it sits, and the binder matches it by prefix against every
+    # parameter, the common ones included. Harness flags were read as the launcher's:
+    # in `agent bash -c 'echo hi'` the -c matched -Cpus, -ContextDir and -Command and
+    # failed as ambiguous, and -p is a unique prefix of the common -PipelineVariable,
+    # so in `agent claude -p "a prompt"` the prompt went to that parameter rather than
+    # to claude.
+    #
+    # A plain function receives its tokens untouched in $args. Split-AgentArgs takes
+    # the launcher's flags from the front and leaves the rest as the command, and the
+    # hashtable splat binds by exact name and never re-reads a value as a flag.
+    $params = Split-AgentArgs -Arguments $args
+    Start-AgentSession @params
+}
+
+
+function Split-AgentArgs {
+    <#
+      Split agent's arguments into the launcher's flags and the command, returned as a
+      hashtable for Start-AgentSession to splat.
+
+      The split is at the first token that is not a flag. Everything before it is the
+      launcher's; everything from it on is the command, passed through untouched. A
+      flag the launcher does not know is an error rather than the start of the command:
+      otherwise `agent -NoNetworl` would run '-NoNetworl' as the command under the
+      default posture, and a flag that selects a posture must not fail by silently
+      applying a different one.
+
+      Names match in full, case-insensitively. No prefix matching: guessing which flag
+      was meant is the defect this replaces.
+
+      Pure apart from reading Start-AgentSession's parameter list, so verify.ps1 runs a
+      table through it without docker.
+    #>
+    [CmdletBinding(PositionalBinding = $false)]
+    param([object[]] $Arguments = @())
+
+    $known    = Get-AgentFlagTable
+    $flagList = ($known.Keys | Sort-Object | ForEach-Object { "-$_" }) -join ' '
+
+    $params = @{}
+    $i = 0
+    while ($i -lt $Arguments.Count) {
+        $a = $Arguments[$i]
+        if (-not ($a -is [string] -and $a.StartsWith('-'))) { break }
+
+        # -Name:value is PowerShell's explicit form: the only way to switch a flag off,
+        # and how a script sets one from a condition, as in -Isolated:$scratch. A plain
+        # function may receive it as '-Name:' followed by the value, or as one string,
+        # so both are read.
+        $name   = $a.Substring(1)
+        $colon  = $name.IndexOf(':')
+        $inline = $null
+        if ($colon -ge 0) {
+            if ($colon -lt $name.Length - 1) { $inline = $name.Substring($colon + 1) }
+            $name = $name.Substring(0, $colon)
+        }
+
+        $p = $known[$name]
+        if (-not $p) {
+            throw ("Unknown flag '$a'. Nothing was started.`n" +
+                   "Flags for agent: $flagList`n" +
+                   "Flags for the harness go after it: agent claude --resume")
+        }
+        $isSwitch = $p.ParameterType -eq [System.Management.Automation.SwitchParameter]
+        if ($isSwitch -and $colon -lt 0) {
+            $params[$p.Name] = $true
+            $i++
+            continue
+        }
+
+        if ($null -ne $inline) {
+            $v = $inline
+            $step = 1
+        }
+        else {
+            if ($i + 1 -ge $Arguments.Count) { throw "$a needs a value. Nothing was started." }
+            $v = $Arguments[$i + 1]
+            $step = 2
+            # A value that looks like a flag is refused unless the colon form said
+            # plainly that it is a value: -Settings:-odd is accepted.
+            if ($colon -lt 0 -and $v -is [string] -and $v.StartsWith('-')) {
+                throw "$a needs a value, but the next argument is the flag '$v'. Nothing was started."
+            }
+        }
+
+        if ($isSwitch) {
+            if ($v -is [bool] -or $v -is [System.Management.Automation.SwitchParameter]) {
+                $params[$p.Name] = [bool]$v
+            }
+            elseif ($v -is [string] -and $v -in @('true', 'false')) {
+                $params[$p.Name] = $v -eq 'true'
+            }
+            else {
+                throw "-$($p.Name): takes `$true or `$false, not '$v'. Nothing was started."
+            }
+            $i += $step
+            continue
+        }
+        if ($p.ParameterType.IsArray) {
+            # Repeatable, and a comma list counts as several: -Env A=1,B=2 -Env C=3
+            if ($params.ContainsKey($p.Name)) { $params[$p.Name] = @($params[$p.Name]) + @($v) }
+            else                              { $params[$p.Name] = @($v) }
+        }
+        elseif ($params.ContainsKey($p.Name)) {
+            throw "$a was given twice. Nothing was started."
+        }
+        else {
+            $params[$p.Name] = $v
+        }
+        $i += $step
+    }
+
+    $command = @()
+    if ($i -lt $Arguments.Count) { $command = @($Arguments[$i..($Arguments.Count - 1)]) }
+
+    # A launcher flag after the command used to bind to the launcher wherever it stood.
+    # Passed through now, `agent claude -Isolated` would start a session that is not
+    # isolated and leave the harness to object, or not. Refused for the three posture
+    # flags only, so moving to the split cannot silently change anyone's posture. The
+    # other launcher names pass through, since a harness argument may share one, as in
+    # `agent git commit -m -build`, and misplaced they fail loudly in the harness.
+    $posture = 'Isolated', 'NoNetwork', 'Firewall'
+    foreach ($t in $command) {
+        if ($t -is [string] -and $t -match '^-([A-Za-z]+)(:.*)?$' -and $Matches[1] -in $posture) {
+            throw ("'$t' comes after the command, so it would go to $($command[0]) " +
+                   "rather than to agent. Nothing was started.`n" +
+                   "Put agent's flags first: agent $t $($command[0]) ...")
+        }
+    }
+
+    if ($command.Count -gt 0) { $params['Command'] = [string[]]$command }
+    $params
+}
+
+
+function Get-AgentFlagTable {
+    # Start-AgentSession's own parameter list, keyed by name, case-insensitively, so a
+    # flag added there is accepted by Split-AgentArgs with nothing else to update.
+    #
+    # No tab completion is registered for agent's flags. Verified live 2026-12-04:
+    # Windows PowerShell 5.1 never consults a -Native argument completer for a function,
+    # and a plain function has no parameters of its own to complete.
+    $common = @([System.Management.Automation.PSCmdlet]::CommonParameters) +
+              @([System.Management.Automation.PSCmdlet]::OptionalCommonParameters)
+    $known = @{}
+    foreach ($p in (Get-Command Start-AgentSession).Parameters.Values) {
+        if ($p.Name -eq 'Command' -or $p.Name -in $common) { continue }
+        $known[$p.Name] = $p
+    }
+    $known
+}
+
+
+function ConvertTo-ShellWord {
+    <#
+      Quote one word for a POSIX shell, as Python's shlex.quote does: bare when every
+      character is safe, otherwise in single quotes.
+
+      An embedded single quote is written '\'' rather than shlex's '"'"'. The result
+      travels to docker.exe inside one argument, and Windows PowerShell 5.1 does not
+      escape a double quote inside a native argument, so a double quote added here
+      would break the argument it was meant to protect.
+    #>
+    param([string] $Word)
+    # \z, not $: in .NET, $ also matches before a final newline, which would pass
+    # "foo<LF>" through bare and end the bash -c command line early.
+    if ($Word -cmatch '^[A-Za-z0-9_@%+=:,./-]+\z') { return $Word }
+    "'" + $Word.Replace("'", "'\''") + "'"
+}
+
+
+function Start-AgentSession {
+    # The session itself, reached through `agent`, which decides what is a flag and
+    # passes the command as -Command. Called directly, the command goes in -Command too:
+    # `Start-AgentSession -Command bash,'-c','echo hi'`. Nothing here takes the leftover
+    # arguments, so PowerShell's binder never reads a harness flag as its own.
+    #
+    # PositionalBinding = $false is required: with it enabled, a bare word such as
+    # 'claude' would bind to the first parameter that takes a value and be used as a
+    # setting instead of a command. Disabled, a bare word is an error.
     [CmdletBinding(PositionalBinding = $false)]
     param(
         # Mount a scratch volume at /work in place of the current directory, and
@@ -219,30 +398,12 @@ function agent {
         # there would let an agent extend its own mount list.
         [string] $Settings,
 
-        # Command to run instead of bash, flags included: `agent claude --resume`
-        [Parameter(ValueFromRemainingArguments = $true)]
+        # Command to run instead of bash, flags included. Named only: agent fills it
+        # from everything after its own flags, as in `agent claude --resume`.
         [string[]] $Command
     )
 
     $ErrorActionPreference = 'Stop'
-
-    # Reject a mistyped flag rather than treat it as a command. With positional binding
-    # disabled, an unrecognised argument falls through to $Command as the executable, so
-    # `agent -NoNetworl` starts a container under the default posture and fails later
-    # inside docker. A flag that selects a security posture must not fail by silently
-    # applying a different one.
-    #
-    # First position only: an executable name never begins with '-', while flags for the
-    # harness legitimately do, as in `agent claude --resume`.
-    if ($Command -and $Command[0].StartsWith('-')) {
-        $switches = $MyInvocation.MyCommand.Parameters.GetEnumerator() |
-                    Where-Object { $_.Key -ne 'Command' -and
-                                   $_.Key -notin [System.Management.Automation.PSCmdlet]::CommonParameters } |
-                    ForEach-Object { "-$($_.Key)" }
-        throw ("Unknown flag '$($Command[0])'. Nothing was started.`n" +
-               "Flags for agent: $($switches -join ' ')`n" +
-               "Flags for the harness go after it: agent claude --resume")
-    }
 
     if ($Firewall -and $NoNetwork) {
         throw "-Firewall and -NoNetwork are contradictory. Pick one."
@@ -535,7 +696,10 @@ function agent {
         # restart, so this belongs here rather than in the image. setpriv then drops to
         # `dev` and execs the real command: root exists only for the setup step, and
         # --inh-caps=-all leaves the session none of the four capabilities.
-        $inner = if ($Command) { $Command -join ' ' } else { 'bash' }
+        #
+        # Each word is shell-quoted before the join. Joined bare, an argument holding a
+        # space reached bash as two words, so the command bash ran was not the one typed.
+        $inner = if ($Command) { @($Command | ForEach-Object { ConvertTo-ShellWord $_ }) -join ' ' } else { 'bash' }
         $drop  = 'setpriv --reuid=dev --regid=dev --clear-groups --inh-caps=-all'
         $dockerArgs += @('bash', '-c', "/usr/local/bin/init-firewall.sh && exec $drop $inner")
     }
