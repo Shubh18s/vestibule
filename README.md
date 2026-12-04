@@ -174,6 +174,18 @@ Scope comes from the working directory. There is nothing to configure per projec
 | `-SkipVerify` | Skip that check | |
 | `-Image`, `-ContextDir` | Use a different tag or build context | |
 
+**Flags go before the command.** Everything from the first word that is not a flag is
+handed to the harness, so `agent bash -c 'echo hi'` and `agent claude -p "a prompt"`
+reach bash and claude with their own flags. Flag names are matched in full: `-Iso` is
+refused rather than guessed, and Tab does not complete them. `-Isolated`, `-NoNetwork` or
+`-Firewall` placed after the command is refused, since it would otherwise go to the
+harness and leave the session in a posture you did not ask for. The colon form works
+too: `-Firewall:$false`.
+
+Two kinds of argument still do not arrive intact, because of how Windows PowerShell 5.1
+passes arguments to `docker.exe`. It does not escape a double quote, so `'say "hi"'`
+breaks apart, and without `-Firewall` it drops an empty argument, `''`, entirely.
+
 **Pick one network posture.** No flag is all of the internet, `-Firewall` is the
 allowlist, `-NoNetwork` is nothing.
 

@@ -195,7 +195,8 @@ Test-Item "arguments do not bind positionally" {
     $ast  = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
     $fn   = $ast.Find({
         param($n)
-        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'agent'
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $n.Name -eq 'Start-AgentSession'
     }, $true)
     if (-not $fn) { return $false }
 
@@ -208,7 +209,21 @@ Test-Item "arguments do not bind positionally" {
         }
     }
     $ok
-} "agent must declare [CmdletBinding(PositionalBinding = `$false)], or 'agent claude' silently rebuilds the image."
+} "Start-AgentSession must declare [CmdletBinding(PositionalBinding = `$false)], or a bare word in a direct call is used as a setting."
+
+# Regression guard: as an advanced function, agent handed harness flags to its own
+# binder, so `agent bash -c 'echo hi'` failed on an ambiguous -c and -p was taken as
+# -PipelineVariable. It must stay a plain function; Split-AgentArgs decides what is a
+# flag. Read from the file, for the reason above.
+Test-Item "agent is a plain function" {
+    $path = Join-Path $PSScriptRoot 'agent.ps1'
+    $ast  = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
+    $fn   = $ast.Find({
+        param($n)
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'agent'
+    }, $true)
+    [bool]($fn -and -not $fn.Body.ParamBlock -and -not $fn.Parameters)
+} "agent must have no param block, or harness flags such as -c reach PowerShell's binder."
 
 # Regression guard: the scope check once asked only whether the working directory held
 # repositories as immediate children. A home directory with its repositories in ~\repos
@@ -245,6 +260,67 @@ foreach ($case in @(
         if ($c.Refuse) { $null -ne $r } else { $null -eq $r }
     } "Get-AgentScopeRefusal should have $verb this path."
 }
+
+# Regression guard for the split. Each case is what a person types after `agent`. A
+# flag the launcher does not know, a prefix of one, or a posture flag placed after the
+# command is refused: each of those used to bind somewhere other than where it was
+# typed. Other launcher names after the command belong to the harness.
+foreach ($c in @(
+    @{ Args = @('claude', '--resume');                    Want = 'cmd=claude|--resume' },
+    @{ Args = @('bash', '-c', 'echo hi');                 Want = 'cmd=bash|-c|echo hi' },
+    @{ Args = @('claude', '-p', 'two words');             Want = 'cmd=claude|-p|two words' },
+    @{ Args = @('-isolated');                             Want = 'Isolated=True' },
+    @{ Args = @('-MemoryGb', '2', 'claude');              Want = 'MemoryGb=2 cmd=claude' },
+    @{ Args = @('-Env', @('A=1', 'B=2'), '-Env', 'C=3');  Want = 'Env=A=1,B=2,C=3' },
+    @{ Args = @('-NoNetworl');                            Want = 'refused' },
+    @{ Args = @('-Iso');                                  Want = 'refused' },
+    @{ Args = @('-Image');                                Want = 'refused' },
+    @{ Args = @('claude', '-Firewall');                   Want = 'refused' },
+    @{ Args = @('claude', '-isolated:', $true);           Want = 'refused' },
+    @{ Args = @('git', 'commit', '-m', '-build');         Want = 'cmd=git|commit|-m|-build' },
+    @{ Args = @('somecli', '-Image', 'x');                Want = 'cmd=somecli|-Image|x' },
+    @{ Args = @('-Firewall:', $false, 'claude');          Want = 'Firewall=False cmd=claude' },
+    @{ Args = @('-Isolated:', $true);                     Want = 'Isolated=True' },
+    @{ Args = @('-Image:tag', 'claude');                  Want = 'Image=tag cmd=claude' },
+    @{ Args = @('-Settings:', '-odd');                    Want = 'Settings=-odd' },
+    @{ Args = @('-Firewall:', 'yes');                     Want = 'refused' }
+)) {
+    Test-Item "split: $(@($c.Args | ForEach-Object { @($_) -join ',' }) -join ' ')" {
+        try { $r = Split-AgentArgs -Arguments $c.Args } catch { return $c.Want -eq 'refused' }
+        $parts = @(foreach ($k in ($r.Keys | Where-Object { $_ -ne 'Command' } | Sort-Object)) {
+            "$k=$(@($r[$k]) -join ',')"
+        })
+        if ($r.ContainsKey('Command')) { $parts += "cmd=$($r['Command'] -join '|')" }
+        ($parts -join ' ') -ceq $c.Want
+    } "Split-AgentArgs should give: $($c.Want)"
+}
+
+# Regression guard: the firewall path joins the command into one bash -c string, and
+# joined bare, an argument holding a space reached bash as two words.
+foreach ($c in @(
+    @{ In = 'claude';    Want = 'claude' },
+    @{ In = '--resume';  Want = '--resume' },
+    @{ In = 'two words'; Want = "'two words'" },
+    @{ In = "it's";      Want = "'it'\''s'" },
+    @{ In = '$HOME';     Want = '''$HOME''' },
+    @{ In = '';          Want = "''" },
+    @{ In = "foo`n";     Want = "'foo`n'" }
+)) {
+    Test-Item "shell word: [$($c.In.Replace("`n", '\n'))]" {
+        (ConvertTo-ShellWord $c.In) -ceq $c.Want
+    } "ConvertTo-ShellWord should give: $($c.Want)"
+}
+
+# The table above builds its arguments by hand. These go through a real plain function,
+# so they test what PowerShell actually puts in $args for the colon form, which is the
+# part the table can only assume.
+function Test-AgentArgv { Split-AgentArgs -Arguments $args }
+Test-Item "colon form through a plain function" {
+    $off = $false
+    $r = Test-AgentArgv -Firewall:$off -Image:tag claude -p 'two words'
+    ($r['Firewall'] -eq $false) -and ($r['Image'] -ceq 'tag') -and
+        (($r['Command'] -join '|') -ceq 'claude|-p|two words')
+} "Split-AgentArgs should read -Firewall:`$false and -Image:tag as typed at a prompt."
 
 Write-Host ""
 if ($script:Failures -eq 0) {
