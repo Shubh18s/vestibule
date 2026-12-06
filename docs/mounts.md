@@ -16,9 +16,6 @@ apply to every posture including ones they were never reviewed against.
   ==============                                  =========================
 
   <project>\ ------------------- bind  rw ------> /work            [w]  cwd
-    .vestibule\
-      allowed-domains.txt                           .vestibule/allowed-domains.txt
-                                                      ^ AGENT_ALLOWLIST, -Firewall only
 
   %USERPROFILE%\.claude\          (only when -Settings is NOT given)
     CLAUDE.md ------------------ bind  ro ------> /home/dev/.claude/CLAUDE.md   [r]
@@ -35,6 +32,12 @@ apply to every posture including ones they were never reviewed against.
 
   %LOCALAPPDATA%\vestibule\
     sessions.jsonl       never mounted   (written host-side, after the session)
+    allowlists\
+      <project>-<hash>.txt   edited by you (Edit-AgentAllowlist); never mounted
+      enforced\
+        <project>-<hash>.txt bind  ro ------> /etc/vestibule/allowed-domains.txt  [r]
+                                                    ^ -Firewall only. Regenerated each
+                                                      launch from the list above
     outbox\ -------------------- bind  rw ------> /home/dev/.vestibule/outbox   [w]
                                                     ^ -Settings only. The one
                                                       writable settings path.

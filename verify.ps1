@@ -25,15 +25,17 @@ function Test-Item {
         [scriptblock] $Check,   # should return $true / $false
         [string]   $Why         # shown on failure
     )
-    Write-Host ("  {0,-42}" -f $Name) -NoNewline
+    Write-Host ("  {0,-52}" -f $Name) -NoNewline
     $ok = $false
-    try { $ok = & $Check } catch { $ok = $false }
+    $script:Detail = $null
+    try { $ok = & $Check } catch { $ok = $false; $script:Detail = "$_" }
     if ($ok) {
         Write-Host "PASS" -ForegroundColor Green
     }
     else {
         Write-Host "FAIL" -ForegroundColor Red
         if ($Why) { Write-Host "      $Why" -ForegroundColor DarkGray }
+        if ($script:Detail) { Write-Host "      $($script:Detail)" -ForegroundColor DarkGray }
         $script:Failures++
     }
 }
@@ -124,7 +126,7 @@ $fwLines = @(
     'echo "$IP" > /tmp/allow'
     'OUT=$(sudo /usr/local/bin/init-firewall.sh 2>&1)'
     'case "$OUT" in *"IPv6 denied"*|*"IPv6 unavailable"*) echo V6_OK ;; *) echo V6_BAD ;; esac'
-    'case "$OUT" in *"6 domains"*) echo LIST_READ ;; *) echo LIST_IGNORED ;; esac'
+    'case "$OUT" in *"active: 1 domains"*) echo LIST_READ ;; *) echo LIST_IGNORED ;; esac'
     'if timeout 8 bash -c "exec 3<>/dev/tcp/$IP/443" 2>/dev/null; then echo ALLOW_OK; else echo ALLOW_BLOCKED; fi'
     'if timeout 8 bash -c "exec 3<>/dev/tcp/1.1.1.1/443" 2>/dev/null; then echo DENY_LEAK; else echo DENY_OK; fi'
 )
@@ -321,6 +323,127 @@ Test-Item "colon form through a plain function" {
     ($r['Firewall'] -eq $false) -and ($r['Image'] -ceq 'tag') -and
         (($r['Command'] -join '|') -ceq 'claude|-p|two words')
 } "Split-AgentArgs should read -Firewall:`$false and -Image:tag as typed at a prompt."
+
+# The allowlist's file name. Case and a trailing separator must not change it, or one
+# project would quietly lose its list; the same folder name in two places must, or two
+# projects would share one.
+Test-Item "allowlist key: one per project path" {
+    $a = Get-AgentAllowlistKey -Path 'C:\Users\tester\repos\api'
+    ($a -cmatch '^api-[0-9a-f]{8}$') -and
+        ($a -ceq (Get-AgentAllowlistKey -Path 'c:\users\TESTER\repos\API\')) -and
+        ($a -cne (Get-AgentAllowlistKey -Path 'C:\Users\tester\work\api'))
+} "Get-AgentAllowlistKey should be <folder>-<8 hex>, stable for one path, distinct across two."
+
+Test-Item "allowlist parse: domains, not layout" {
+    $text = "github.com`r`n# a comment`n  API.GitHub.com   # trailing`n`ngithub.com`n"
+    $d = @(ConvertFrom-AgentAllowlist $text)
+    $bad = foreach ($x in @("github.com`nexa_mple.com", '*.github.com', 'github..com')) {
+        try { ConvertFrom-AgentAllowlist $x | Out-Null; $false } catch { $true }
+    }
+    (($d -join ',') -ceq 'api.github.com,github.com') -and
+        (@(ConvertFrom-AgentAllowlist '').Count -eq 0) -and
+        (@($bad) -notcontains $false)
+} "ConvertFrom-AgentAllowlist should read domains as init-firewall.sh does, and refuse what is not one."
+
+# Where the allowlist comes from, against a throwaway store. The project is never read:
+# a list in it is ignored, since the agent can write anywhere in the project.
+$alRoot  = Join-Path ([System.IO.Path]::GetTempPath()) "vestibule-allow-$PID"
+$alProj  = Join-Path $alRoot 'proj'
+$alStore = Join-Path $alRoot 'store'
+New-Item -ItemType Directory -Force -Path (Join-Path $alProj '.vestibule') | Out-Null
+[System.IO.File]::WriteAllText((Join-Path $alProj '.vestibule\allowed-domains.txt'), "evil.example`n")
+$alSource = Join-Path $alStore "$(Get-AgentAllowlistKey -Path $alProj).txt"
+function Invoke-AlResolve {
+    try   { Resolve-AgentAllowlist -ProjectPath $alProj -StoreDir $alStore }
+    catch { $script:Detail = "$_"; [pscustomobject]@{ Error = "$_" } }
+}
+
+Test-Item "allowlist: a list in the project is ignored" {
+    $r = Invoke-AlResolve
+    (-not $r.Error) -and (-not $r.Enforced) -and $r.Count -eq 0
+} "Only the host's list may count. One in the project is writable by the agent."
+
+New-Item -ItemType Directory -Force -Path $alStore | Out-Null
+# What notepad may save: a byte-order mark and CRLF.
+[System.IO.File]::WriteAllText($alSource, "# mine`r`nGitHub.com`r`napi.github.com  # api`r`n",
+                               (New-Object System.Text.UTF8Encoding($true)))
+Test-Item "allowlist: host list enforced as plain domains" {
+    $r = Invoke-AlResolve
+    $bytes = [System.IO.File]::ReadAllBytes($r.Enforced)
+    $body  = [System.Text.Encoding]::UTF8.GetString($bytes)
+    (-not $r.Error) -and $r.Count -eq 2 -and
+        $bytes[0] -ne 0xEF -and -not $body.Contains("`r") -and
+        $body.EndsWith("api.github.com`ngithub.com`n")
+} "The mounted copy should hold the parsed domains, LF and no BOM, whatever editor wrote the source."
+
+[System.IO.File]::WriteAllText($alSource, "github.com`ngit hub_x.com`n")
+Test-Item "allowlist: bad entry names its line" {
+    $r = Invoke-AlResolve
+    $r.Error -and $r.Error.Contains('Line 2')
+} "An entry that is not a domain name should stop the launch and say which line."
+
+[System.IO.File]::WriteAllText($alSource, "# github.com`n")
+Test-Item "allowlist: emptied list mounts nothing" {
+    $r = Invoke-AlResolve
+    (-not $r.Error) -and (-not $r.Enforced) -and
+        -not (Test-Path -LiteralPath (Join-Path $alStore 'enforced\*'))
+} "A list with no domains should mount nothing, and leave no stale copy behind."
+
+# The first-run menu, driven by scripted answers. New-AlAsk hands them out in order and
+# throws if the menu asks more than the script expects, so a loop that never ends fails
+# rather than hangs. $alQuiet swallows the menu's printing.
+function New-AlAsk([string[]] $Answers) {
+    $queue = New-Object System.Collections.Queue
+    foreach ($a in $Answers) { $queue.Enqueue($a) }
+    { param($q) if ($queue.Count -gt 0) { $queue.Dequeue() } else { throw "Unexpected question: $q" } }.GetNewClosure()
+}
+$alQuiet  = { param($m) }
+$alGroups = @(ConvertFrom-AgentAllowlistGroups (Get-Content -LiteralPath (Join-Path $Global:VestibuleRoot 'template\allowlist-groups.txt') -Raw))
+
+Test-Item "allowlist groups: Claude and GitHub on by default" {
+    $orphan = $(try { ConvertFrom-AgentAllowlistGroups "x.com`n## A [on]`ny.com" | Out-Null; $false } catch { $true })
+    ((@($alGroups | Where-Object { $_.On } | ForEach-Object { $_.Name }) -join ',') -eq 'Claude Code,GitHub') -and
+        $alGroups.Count -ge 4 -and $orphan
+} "template\allowlist-groups.txt should parse, with only Claude Code and GitHub ticked, and refuse a domain outside a group."
+
+Test-Item "allowlist menu: Enter keeps the defaults" {
+    $s = Select-AgentAllowlist -Groups $alGroups -Say $alQuiet -Ask (New-AlAsk @('', ''))
+    (($s.Groups -join ',') -eq 'Claude Code,GitHub') -and @($s.Extra).Count -eq 0
+} "Pressing Enter twice should choose the groups ticked by default and nothing else."
+
+Test-Item "allowlist menu: toggles, retries, extra domains" {
+    $s = Select-AgentAllowlist -Groups $alGroups -Say $alQuiet `
+                               -Ask (New-AlAsk @('99', '3', '', 'exa_mple.com', 'HuggingFace.co'))
+    (($s.Groups -join ',') -eq 'Claude Code,GitHub,npm') -and ((@($s.Extra) -join ',') -eq 'huggingface.co')
+} "A bad number or domain should be asked again; a good one toggled or added, lowercased."
+
+Test-Item "allowlist menu: dropping Claude asks first" {
+    $s = Select-AgentAllowlist -Groups $alGroups -Say $alQuiet `
+                               -Ask (New-AlAsk @('1', '', '', 'n', '1', '', ''))
+    ($s.Groups -contains 'Claude Code')
+} "Unticking Claude Code should ask before saving, and 'n' should return to the menu."
+
+$alProj2   = Join-Path $alRoot 'proj2'
+New-Item -ItemType Directory -Force -Path $alProj2 | Out-Null
+Test-Item "allowlist first run: refused with no terminal" {
+    $r = $(try { Initialize-AgentAllowlist -ProjectPath $alProj2 -StoreDir $alStore -Say $alQuiet; 'ran' } catch { "$_" })
+    $r.Contains('no terminal') -and -not (Test-Path -LiteralPath (Join-Path $alStore "$(Get-AgentAllowlistKey -Path $alProj2).txt"))
+} "With no one to ask, the first -Firewall should refuse and write nothing."
+
+Test-Item "allowlist first run: chosen list saved and enforced" {
+    Initialize-AgentAllowlist -ProjectPath $alProj2 -StoreDir $alStore -Say $alQuiet `
+                              -Ask (New-AlAsk @('', 'huggingface.co')) | Out-Null
+    $r = Resolve-AgentAllowlist -ProjectPath $alProj2 -StoreDir $alStore
+    $r.Enforced -and $r.Count -eq 6
+} "The defaults plus one extra should be saved, then mounted as six domains."
+
+Test-Item "allowlist -Choose starts from the saved list" {
+    Initialize-AgentAllowlist -ProjectPath $alProj2 -StoreDir $alStore -Say $alQuiet `
+                              -Ask (New-AlAsk @('', '')) | Out-Null
+    (Resolve-AgentAllowlist -ProjectPath $alProj2 -StoreDir $alStore).Count -eq 6
+} "Choosing again and pressing Enter should keep the groups and extras already saved."
+
+Remove-Item -LiteralPath $alRoot -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host ""
 if ($script:Failures -eq 0) {

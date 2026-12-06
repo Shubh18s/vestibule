@@ -76,8 +76,8 @@ ENV UV_PROJECT_ENVIRONMENT=/home/dev/.venv
 # version, so a model that postdates this pin needs a bump here before a session can
 # select it.
 #
-# The firewall's built-in allowlist names Anthropic endpoints only; a harness using
-# another provider needs that host in its project .vestibule/allowed-domains.txt.
+# Under -Firewall a harness reaches only what its project's allowlist names, so one
+# using another provider needs that host added there (Edit-AgentAllowlist).
 ARG HARNESSES="@anthropic-ai/claude-code@2.1.316"
 RUN npm install -g ${HARNESSES} && npm cache clean --force
 
@@ -90,8 +90,8 @@ COPY tmux.conf /etc/tmux.conf
 
 ARG USERNAME=dev
 
-# env_keep is load-bearing: sudo resets the environment, discarding AGENT_ALLOWLIST and
-# leaving the firewall on its built-in domains while still reporting success.
+# env_keep is load-bearing: sudo resets the environment, discarding AGENT_ALLOWLIST, and
+# the firewall would look for the list in the wrong place.
 #
 # /work must exist here AND be owned by the user. An empty named volume inherits
 # ownership from the image path; with no such directory it is created root-owned and
