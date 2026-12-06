@@ -1,0 +1,29 @@
+# The groups offered when a project's allowlist is first chosen, by `agent -Firewall` or
+# `Edit-AgentAllowlist -Choose`. Not an allowlist itself: each project's list is saved on
+# your machine, outside the project, and nothing here applies until it is chosen.
+#
+# A line '## <name> [on]' or '## <name> [off]' starts a group; the domains under it, one
+# per line, belong to it until the next. [on] is ticked by default. '#' starts a comment.
+# Add a group here and the menu offers it.
+#
+# Every domain chosen is attack surface you are accepting for that project. Keep groups
+# small, so choosing one does not bring in more than its name says.
+
+## Claude Code [on]
+api.anthropic.com
+statsig.anthropic.com       # feature flags and config
+
+## GitHub [on]
+github.com
+api.github.com
+codeload.github.com         # where git clone and tarball fetches actually land
+
+## npm [off]
+registry.npmjs.org
+
+## PyPI [off]
+pypi.org                    # uv metadata
+files.pythonhosted.org      # uv wheels
+
+## PyTorch CUDA wheels [off]
+download.pytorch.org

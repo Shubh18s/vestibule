@@ -165,7 +165,7 @@ Scope comes from the working directory. There is nothing to configure per projec
 | *(none)* | Current directory mounted read-write. Full internet | |
 | `-Isolated` | A scratch volume at `/work` and nothing else. Nothing from your machine is mounted: no project, no login, no transcripts, no preferences. The scratch volume persists per project name | `git clone` inside to get started, and log in to Claude each session, since the container holds no credential of yours |
 | `-NoNetwork` | `--network=none` | The agent cannot reach its own API, so no login and no Claude. See the combinations below |
-| `-Firewall` | Egress allowlist, from the 5 built-in domains plus `.vestibule/allowed-domains.txt` in your project | Grants four capabilities during startup only. Blocked requests hang rather than fail |
+| `-Firewall` | Egress allowlist: only the domains in this project's list, kept on your machine (`Edit-AgentAllowlist`) | Grants four capabilities during startup only. Blocked requests hang rather than fail |
 | `-Env NAME=VALUE` | Passes variables that die with the container | The session can read them. Use short-lived, narrowly scoped values |
 | `-Settings <path>` | Carries your agent configuration in read-only: `claude\CLAUDE.md`, `claude\commands\`, `claude\skills\`, `claude\hooks\`, `tmux.conf`. Defaults to `$env:VESTIBULE_SETTINGS` | Read-only, so a session cannot record a change to its own settings. It proposes one in the outbox instead |
 | `-Force` | Overrides the repo-parent guard below. It does not override the scope refusal | |
@@ -188,6 +188,33 @@ breaks apart, and without `-Firewall` it drops an empty argument, `''`, entirely
 
 **Pick one network posture.** No flag is all of the internet, `-Firewall` is the
 allowlist, `-NoNetwork` is nothing.
+
+**The allowlist lives on your machine, not in the project.** Everything in the project
+is writable by the agent, so a list kept there would let the agent widen its own egress.
+The list is also the whole policy: nothing is built in, not even Claude's own API.
+
+The first `agent -Firewall` in a project asks what it may reach:
+
+```
+No allowlist for my-project yet. Choose what this project may reach.
+
+  [x]  1  Claude Code          api.anthropic.com statsig.anthropic.com
+  [x]  2  GitHub               github.com api.github.com codeload.github.com
+  [ ]  3  npm                  registry.npmjs.org
+  [ ]  4  PyPI                 pypi.org files.pythonhosted.org
+  [ ]  5  PyTorch CUDA wheels  download.pytorch.org
+
+Numbers to toggle (e.g. "2 5"), or Enter to keep: 4
+Other domains, separated by spaces (Enter for none): huggingface.co
+```
+
+The choice is saved to `%LOCALAPPDATA%\vestibule\allowlists\`, under the folder name and
+a hash of the full path, so each worktree has its own, and later launches print its path.
+`Edit-AgentAllowlist` opens it in Notepad; `Edit-AgentAllowlist -Choose` shows the menu
+again. Changes apply at the next `agent -Firewall`. An entry that is not a domain name
+stops the launch and names its line. The groups come from
+[template/allowlist-groups.txt](template/allowlist-groups.txt); add one there and the menu
+offers it. From a script, with no terminal to ask at, a project with no list is refused.
 
 ### Bringing your own agent settings
 
@@ -239,9 +266,8 @@ present, executable and never invoked.
   yours mounted, no egress, no credential inside. Populate the scratch volume in a first
   session with the network on, then re-enter offline to run whatever you fetched. Claude
   itself cannot run offline, so that second session is for running code, not agents.
-- **`-Firewall -Isolated`** runs, but the allowlist file lives in your project directory,
-  which an isolated session does not mount. Only the 5 built-in domains apply, and
-  `github.com` is not one of them, so `git clone` hangs. Use `-Isolated` on its own.
+- **`-Firewall -Isolated`** is refused. Allowlists belong to a project, and an isolated
+  session is not one, so there would be nothing to allow. Use `-Isolated` on its own.
 - **`-Isolated` already skips both guards**, so it never needs `-Force`.
 
 **Two guards, and only one of them yields.**
@@ -285,8 +311,8 @@ agent opencode
 
 Baking them in at build time is deliberate: the agent has no write access to
 `/usr/local`, so it cannot update itself, and `docker history` shows exactly what went
-in. Note the firewall's built-in allowlist names Anthropic endpoints only -- a harness
-using another provider needs that host added to its project allowlist.
+in. Under `-Firewall`, a harness using another provider needs that host added to its
+project allowlist (`Edit-AgentAllowlist`).
 
 **VS Code instead of the terminal.**
 

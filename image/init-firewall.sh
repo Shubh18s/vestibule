@@ -11,25 +11,18 @@
 #
 set -euo pipefail
 
-# Minimum needed for the agent to function at all. Kept deliberately tiny.
-ALLOWED_DOMAINS=(
-  api.anthropic.com          # Claude Code itself
-  statsig.anthropic.com      # feature flags / config
-  registry.npmjs.org         # npm
-  pypi.org                   # uv metadata
-  files.pythonhosted.org     # uv wheels
-)
-
-# Per-project additions, one domain per line, '#' comments allowed.
+# The project's allowlist, one domain per line, '#' comments allowed. It is the whole
+# policy: nothing is built in, so the agent's own API is reachable only if listed.
+# agent.ps1 has a person choose the list the first time a project runs -Firewall.
 #
-# This path sits inside the writable workspace, so the agent can append to it and widen
-# its own policy. It takes effect only next session (the agent cannot restart the
-# container) and shows up in `git diff`. To remove the possibility, point
-# AGENT_ALLOWLIST at a read-only mount outside the workspace.
+# Read from a read-only mount outside the workspace. agent.ps1 keeps each project's list
+# on the host, never in /work, where the agent could widen its own policy by editing it.
 #
-# The default must match the workspace mount point used by agent.ps1. A mismatch fails
-# SILENTLY: the file is not found and only the built-in domains apply.
-ALLOWLIST_FILE="${AGENT_ALLOWLIST:-/work/.vestibule/allowed-domains.txt}"
+# The default must match the mount point agent.ps1 uses, which also sets it explicitly.
+# A mismatch fails closed: the file is not found, nothing is allowed, and the count
+# below reads 0.
+ALLOWLIST_FILE="${AGENT_ALLOWLIST:-/etc/vestibule/allowed-domains.txt}"
+ALLOWED_DOMAINS=()
 
 if [[ -f "$ALLOWLIST_FILE" ]]; then
   while IFS= read -r line; do
@@ -94,5 +87,6 @@ else
   echo "WARNING: ip6tables not found; IPv6 cannot be denied" >&2
 fi
 
-printf 'egress allowlist active -- %d domains, %d addresses; IPv6 %s\n' \
+# Indented to sit in the table agent.ps1 prints just before it.
+printf '  firewall active: %d domains, %d addresses, IPv6 %s\n' \
   "${#ALLOWED_DOMAINS[@]}" "$(ipset list allowed | grep -cE '^[0-9]+\.')" "$v6_state"

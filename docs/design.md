@@ -215,9 +215,19 @@ is IPv4-only, so rather than leave a second address family unpoliced the script 
 is unfiltered". And **blocked connections hang rather than fail**, because rules `DROP`
 rather than `REJECT`; in practice a blocked request looks like a slow one.
 
-The built-in allowlist names Anthropic endpoints and the package registries only. A
-harness using another provider, or a session that needs to reach a source forge, needs
-those hosts in the project's `.vestibule/allowed-domains.txt`.
+Nothing is built into the image: each project's list is the whole policy, so what a
+session can reach is one file a person can read. It is chosen at the host's terminal the
+first time `-Firewall` runs in a project, from groups in `template/allowlist-groups.txt`,
+with Claude Code and GitHub ticked by default. A harness using another provider needs
+that host added.
+
+The allowlist is kept on the host, outside the project, one file per project path, and
+mounted read-only. Anything inside the workspace is writable by the agent, so a list
+kept there would let the agent add to the list that constrains it. Mounting a project
+file a second time as read-only would not close that: both paths are the same bytes, and
+the writable `/work` mount still reaches them. An intermediate design kept a proposal in
+the project and asked before adopting each addition. It was dropped because the person
+was still being asked to approve text the agent had written.
 
 The strongest posture available today is `--network=none`, or an `--internal` network
 shared only with a local model container: no egress at all, and no credential in the
