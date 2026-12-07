@@ -1,0 +1,192 @@
+# Using vestibule
+
+The [README](../README.md) covers installing and the everyday commands. This page is the
+reference: every flag, how they combine, when `agent` refuses to start, and the practical
+details that come up once you use it daily.
+
+Scope comes from the working directory. There is nothing to configure per project,
+except the firewall's allowlist, which is chosen the first time you use it.
+
+## Every flag
+
+| Flag | What it does | What it costs you |
+|---|---|---|
+| *(none)* | Current directory mounted read-write. Full internet | |
+| `-Isolated` | A scratch volume at `/work` and nothing else. Nothing from your machine is mounted: no project, no login, no transcripts, no preferences. The scratch volume persists per project name | `git clone` inside to get started, and log in to Claude each session, since the container holds no credential of yours |
+| `-NoNetwork` | `--network=none` | The agent cannot reach its own API, so no login and no Claude |
+| `-Firewall` | Egress allowlist: only the domains in this project's list, kept on your machine | Grants four capabilities during startup only. Blocked requests hang rather than fail |
+| `-Env NAME=VALUE` | Passes variables that die with the container | The session can read them. Use short-lived, narrowly scoped values |
+| `-Settings <path>` | Carries your agent configuration in read-only. Defaults to `$env:VESTIBULE_SETTINGS`. See [template/settings](../template/settings/README.md) | Read-only, so a session cannot record a change to its own settings. It proposes one in the outbox instead |
+| `-Force` | Overrides the repo-parent guard below. It does not override the scope refusal | |
+| `-MemoryGb`, `-Cpus` | Default 8 and 4. Per container, not a total | |
+| `-Build`, `-BuildArg` | Rebuild the image, then verify it | Minutes |
+| `-SkipVerify` | Skip that check | |
+| `-Image`, `-ContextDir` | Use a different tag or build context | |
+
+**Flags go before the command.** Everything from the first word that is not a flag is
+handed to the harness, so `agent bash -c 'echo hi'` and `agent claude -p "a prompt"`
+reach bash and claude with their own flags. Flag names are matched in full: `-Iso` is
+refused rather than guessed, and Tab does not complete them. `-Isolated`, `-NoNetwork` or
+`-Firewall` placed after the command is refused, since it would otherwise go to the
+harness and leave the session in a posture you did not ask for. The colon form works
+too: `-Firewall:$false`.
+
+Two kinds of argument still do not arrive intact, because of how Windows PowerShell 5.1
+passes arguments to `docker.exe`. It does not escape a double quote, so `'say "hi"'`
+breaks apart, and without `-Firewall` it drops an empty argument, `''`, entirely. In
+PowerShell 5.1, escape inner quotes with a backslash: `'echo \"a b\"'`.
+
+## Network postures
+
+Pick one. No flag is all of the internet, `-Firewall` is the allowlist, `-NoNetwork` is
+nothing.
+
+### The allowlist
+
+The list lives on your machine, not in the project. Everything in the project is writable
+by the agent, so a list kept there would let the agent widen its own egress. The list is
+also the whole policy: nothing is built into the image, not even Claude's own API.
+
+- The first `agent -Firewall` in a project shows a menu of groups, with Claude Code and
+  GitHub ticked, and asks for any other domains. The groups come from
+  [template/allowlist-groups.txt](../template/allowlist-groups.txt); add one there and
+  the menu offers it.
+- The choice is saved in `%LOCALAPPDATA%\vestibule\allowlists\`, named by the folder and
+  a hash of its full path, so each worktree has its own. The session's readout prints
+  the path.
+- `Edit-AgentAllowlist` opens it in Notepad; `Edit-AgentAllowlist -Choose` shows the menu
+  again, starting from what is saved. Changes apply at the next `agent -Firewall`.
+- An entry that is not a domain name stops the launch and names its line.
+- From a script, with no terminal to ask at, a project with no list is refused.
+
+A blocked connection hangs rather than failing, because the firewall drops packets
+instead of rejecting them. A command that never returns usually means a missing domain.
+
+### Combining them
+
+- **`-Firewall -NoNetwork`** is refused. They contradict.
+- **`-Firewall -Isolated`** is refused. Allowlists belong to a project, and an isolated
+  session is not one, so there would be nothing to allow. Use `-Isolated` on its own.
+- **`-NoNetwork -Isolated`** runs, and is the strongest posture available: nothing of
+  yours mounted, no egress, no credential inside. Populate the scratch volume in a first
+  session with the network on, then re-enter offline to run whatever you fetched. Claude
+  itself cannot run offline, so that second session is for running code, not agents.
+- **`-Isolated` already skips both guards below**, so it never needs `-Force`.
+
+## When agent refuses to start
+
+Two guards, and only one of them yields.
+
+**Scope.** Some directories are too broad to hand over at all, and `agent` refuses them
+on the shape of the path rather than on what is inside: a drive root, your home directory
+or anything above it, `Documents`, `Desktop`, `Downloads`, `OneDrive`, and the credential
+stores `.ssh`, `.aws`, `.claude`, `.gnupg`, `.azure`, `.kube`, `.docker`, `.config`.
+There is no `-Force` for these. `cd` into a single project, or use `-Isolated`.
+
+The check reads the path because reading the contents cannot answer the question. This
+guard originally asked only whether the directory held repositories as immediate
+children, which `C:\Users\you` does not when they live in `~\repos`: `agent` in a home
+directory mounted `.ssh`, `.aws` and `.claude` read-write at `/work` and reported a
+normal session. A home directory holding no repositories is still a home directory, and
+only the path knows that.
+
+**Repo-parent.** If the current directory is not a repository but contains some, `agent`
+refuses: running it from `~/repos` would otherwise mount every project you own. `cd` into
+one repository, use `-Isolated`, or pass `-Force` for a deliberate multi-repo session.
+
+## Passing a credential
+
+`-Env` takes `NAME=VALUE` pairs that live and die with the container, unlike anything
+written into the home volume. Use short-lived, narrowly scoped values; a credential passed
+this way is readable by the agent for the session:
+
+```powershell
+$c = aws configure export-credentials --profile bedrock-agent | ConvertFrom-Json
+agent -Env "AWS_ACCESS_KEY_ID=$($c.AccessKeyId)",
+           "AWS_SESSION_TOKEN=$($c.SessionToken)" opencode
+```
+
+The startup readout names the variables it was handed, never their values.
+
+## Other harnesses
+
+Which agent CLIs the image contains is a build argument:
+
+```powershell
+agent -Build -BuildArg "HARNESSES=@anthropic-ai/claude-code opencode-ai"
+agent opencode
+```
+
+Baking them in at build time is deliberate: the agent has no write access to
+`/usr/local`, so it cannot update itself, and `docker history` shows exactly what went
+in. Under `-Firewall`, a harness using another provider needs that host added to its
+project's allowlist.
+
+## VS Code instead of the terminal
+
+```powershell
+New-AgentDevcontainer
+# Ctrl+Shift+P -> Dev Containers: Reopen in Container
+```
+
+Same isolation, same home volume, so both launchers share one login and one history. It
+cannot apply the egress allowlist; [template/README.md](../template/README.md) explains
+why, and what to do instead.
+
+## What gets recorded
+
+Both launchers append one line per session to `%LOCALAPPDATA%\vestibule\sessions.jsonl`,
+outside any repository so no mount can reach it. `agent` warns if that ever stops being
+true.
+
+```powershell
+Get-AgentSessions                    # last 20
+Get-AgentSessions -Project myrepo    # one project
+```
+
+```
+When        Project       Via          Cmd    Secs Net        Changed Exit
+08-26 22:49 myrepo        agent        claude  361 allowlist        4    0
+08-26 23:15 myrepo        devcontainer  ---    ---  default        ---  ---
+```
+
+Project, command, duration, network posture, the *names* of any `-Env` variables, exit
+code, and files changed in the working tree. That last count comes from git on the host,
+and `agent` prints it as a session ends. Devcontainer rows carry nulls for duration and
+outcome, there being no host-side hook for a session ending: unknown, not clean.
+
+It does not capture behaviour: not which commands ran, not what was attempted and
+blocked.
+
+## Practical notes
+
+**Logging in is once per project.** The credential lives on that project's home volume,
+which is what keeps one project's session out of another's transcripts. A single shared
+volume would be a one-line change, but it rebuilds inside the sandbox the same credential
+pile the design avoids outside it. An `-Isolated` session mounts no home volume at all,
+so it holds no credential to exfiltrate and logs in every time.
+
+**Python environments land on the home volume, not your project.** The image sets
+`UV_PROJECT_ENVIRONMENT=/home/dev/.venv`, so `uv sync` inside a session does not write a
+`.venv` into your bind-mounted project. Without it a Linux virtualenv lands on your host,
+where its binaries are the wrong platform and it can overwrite an environment you already
+had there. Do not override it.
+
+**Git identity does not come along.** No `.gitconfig` and no SSH keys inside, so commits
+fail on missing identity until you set one, and pushing over SSH will not work. Set it
+once per project; the home volume keeps it.
+
+**The home volume is seeded once.** An empty volume is populated from the image the first
+time it is mounted, never again. Adding files to the image's home directory will not
+reach volumes that already exist.
+
+**Multi-repo sessions.** The mount list is the scope declaration. Add one bind per repo
+the task needs, and mount reference-only repos read-only.
+
+**No GPU by default.** `--gpus all` needs the NVIDIA Container Toolkit and the launcher
+does not pass it. For a local model, run it in its own container and attach that to the
+session's network rather than giving the agent the GPU.
+
+**Checking the image.** `verify.ps1` runs after every build, takes about twenty seconds,
+and blocks the session on failure. Run it by hand with `.\verify.ps1`, or pass
+`agent -SkipVerify` to get past a known failure.

@@ -709,7 +709,8 @@ function Start-AgentSession {
         [string] $ContextDir = (Join-Path $Global:VestibuleRoot 'image'),
 
         # Agent configuration carried into the session read-only; the layout and the
-        # harness-namespace rule are in README.md. Defaults to $env:VESTIBULE_SETTINGS.
+        # harness-namespace rule are in template\settings\README.md. Defaults to
+        # $env:VESTIBULE_SETTINGS.
         #
         # The mapping lives in the table below rather than in a manifest inside the
         # settings directory: that directory is mounted into the session, so a manifest

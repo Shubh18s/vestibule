@@ -22,7 +22,13 @@ Every entry is optional. A path that is not here is simply not mounted.
 
 **A subdirectory is one harness's configuration; the root is what they all share.**
 `claude\` is Claude Code's. `tmux.conf` is at the root because a multiplexer is not a
-harness setting. Only `claude\` is implemented today.
+harness setting. Only `claude\` is implemented today. Another harness means adding its
+mapping to `agent.ps1`, a launcher change you can review, rather than a manifest in this
+directory: it is mounted into the session, so a manifest here would let an agent extend
+its own mount list.
+
+Without `-Settings`, the host's own `~/.claude/CLAUDE.md` is mounted read-only, and no
+outbox is created.
 
 ## Editing it
 
@@ -38,7 +44,11 @@ which is mounted read-write for that purpose. Fold the good ones in later.
 
 ## Two things that will bite you
 
-**Hooks are mounted, not wired.** See `claude/settings.json.example`.
+**Hooks are mounted, not wired.** A hook runs only when `~/.claude/settings.json` lists
+it, and that file lives on each project's home volume rather than here, because it also
+holds per-project choices such as the model. Until you copy the `"hooks"` section of
+`claude/settings.json.example` into it, once per project, a mounted hook is present,
+executable and never invoked. The session's readout reminds you while hooks are mounted.
 
 **Commit `.gitattributes` before anything else.** A `.sh` file checked out with CRLF on
 Windows makes the kernel look for an interpreter named `bash\r`; the hook then exits 127
