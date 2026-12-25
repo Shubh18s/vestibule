@@ -202,6 +202,18 @@ belong in the app, which is agent-written code. Serve from `name.localhost` rath
 `localhost` so the app does not share cookies with other local servers. The
 devcontainer template does not yet express `-Publish`; it publishes nothing.
 
+What leaves through it: the app's server runs in the container, but what it serves does
+not stay there. HTML and JavaScript the agent wrote run in the host's browser, outside the
+container and outside the egress allowlist. A page can send anything the container can
+read, the project and the session's own login included, to any address the browser can
+reach. The browser's own sandbox still holds, so a page cannot read host files or start
+programs, but it can send requests to other services on `localhost` and, served from bare
+`localhost`, share their cookies. A file or command the app hands over and the user then
+runs on the host is outside both sandboxes. The firewall cannot address any of this,
+because none of it passes through the container. The mitigation is on the host: open
+published apps in a browser profile with no logins and no saved sessions. Turning
+JavaScript off closes the gap too, at the cost of most agent-built apps rendering nothing.
+
 ## 3. Governed egress
 
 **The weakest of the four.**
