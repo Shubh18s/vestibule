@@ -43,6 +43,31 @@ function Invoke-Docker {
 }
 
 
+function Invoke-Git {
+    <#
+      Run git with $ErrorActionPreference forced to Continue, for the same reason as
+      Invoke-Docker: `2>$null` does not stop 'Stop' from turning native stderr into a
+      terminating error.
+
+      Hit 2026-12-25: `agent` in a repository with no commits yet aborted before launch,
+      because `git rev-parse HEAD` on an unborn branch writes "ambiguous argument 'HEAD'"
+      to stderr. Callers here only read stdout and treat no output as unknown.
+
+      Named parameters rather than remaining arguments: called directly, tokens such as
+      -C and --verify would be offered to PowerShell's own parameter binder first.
+    #>
+    [CmdletBinding(PositionalBinding = $false)]
+    param(
+        [Parameter(Mandatory)] [string]   $Path,
+        [Parameter(Mandatory)] [string[]] $Arguments
+    )
+
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & git -C $Path @Arguments 2>$null } finally { $ErrorActionPreference = $prev }
+}
+
+
 function Write-AgentSessionRecord {
     <#
       Append one session record to the host-side log.
@@ -87,7 +112,7 @@ function Get-GitWorkingState {
     $state = @{}
     if (-not $Path -or -not (Test-Path (Join-Path $Path '.git'))) { return $state }
 
-    foreach ($line in @(git -C $Path status --short 2>$null)) {
+    foreach ($line in @(Invoke-Git -Path $Path -Arguments 'status', '--short')) {
         # Format is XY<space>PATH. A rename reads "old -> new" and is kept as one entry.
         if ($line.Length -gt 3) { $state[$line.Substring(3)] = $line.Substring(0, 2) }
     }
@@ -1119,7 +1144,7 @@ function Start-AgentSession {
 
     $gitBefore = $null
     if ($mountedPath -and (Test-Path (Join-Path $mountedPath '.git'))) {
-        $gitBefore = (git -C $mountedPath rev-parse HEAD 2>$null)
+        $gitBefore = (Invoke-Git -Path $mountedPath -Arguments 'rev-parse', '--verify', '--quiet', 'HEAD')
     }
     $stateBefore = Get-GitWorkingState -Path $mountedPath
 
@@ -1143,7 +1168,7 @@ function Start-AgentSession {
     $gitAfter = $null
     if ($launched) {
         if ($mountedPath -and (Test-Path (Join-Path $mountedPath '.git'))) {
-            $gitAfter = (git -C $mountedPath rev-parse HEAD 2>$null)
+            $gitAfter = (Invoke-Git -Path $mountedPath -Arguments 'rev-parse', '--verify', '--quiet', 'HEAD')
         }
         $stateAfter = Get-GitWorkingState -Path $mountedPath
 
