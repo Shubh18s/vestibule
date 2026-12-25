@@ -25,7 +25,7 @@ $ErrorActionPreference = 'Stop'
 
 $head = $null
 if (Test-Path (Join-Path $Mounted '.git')) {
-    $head = (git -C $Mounted rev-parse HEAD 2>$null)
+    $head = (Invoke-Git -Path $Mounted -Arguments 'rev-parse', '--verify', '--quiet', 'HEAD')
 }
 
 Write-AgentSessionRecord -MountedPath $Mounted -Fields @{
