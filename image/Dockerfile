@@ -91,7 +91,9 @@ COPY tmux.conf /etc/tmux.conf
 ARG USERNAME=dev
 
 # env_keep is load-bearing: sudo resets the environment, discarding AGENT_ALLOWLIST, and
-# the firewall would look for the list in the wrong place.
+# the firewall would look for the list in the wrong place. AGENT_INBOUND_PORTS likewise,
+# or verify.ps1's inbound probe, which runs the script through sudo, would open nothing.
+# agent itself starts the script as root and needs neither.
 #
 # /work must exist here AND be owned by the user. An empty named volume inherits
 # ownership from the image path; with no such directory it is created root-owned and
@@ -99,7 +101,7 @@ ARG USERNAME=dev
 # only the isolated path is affected.
 RUN useradd --create-home --shell /bin/bash ${USERNAME} \
  && printf '%s\n%s\n' \
-      'Defaults!/usr/local/bin/init-firewall.sh env_keep += "AGENT_ALLOWLIST"' \
+      'Defaults!/usr/local/bin/init-firewall.sh env_keep += "AGENT_ALLOWLIST AGENT_INBOUND_PORTS"' \
       "${USERNAME} ALL=(root) NOPASSWD: /usr/local/bin/init-firewall.sh" \
       > /etc/sudoers.d/10-init-firewall \
  && chmod 0440 /etc/sudoers.d/10-init-firewall \

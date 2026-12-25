@@ -170,6 +170,38 @@ given and nothing else.
 roughly thirty before allocation fails with an error that does not name the cause.
 `docker network prune` is safe; `agent` recreates what it needs.
 
+### Inbound: `-Publish`
+
+A session can serve something back: an app the agent wrote, opened in the host's
+browser. That is a connector pointing the other way, from this machine into the
+container, and it gets the same treatment as a mount. It is declared by the launcher,
+shown in the readout, and absent unless asked for.
+
+```powershell
+agent -Firewall -Publish 8765 claude
+```
+
+- **Loopback only.** The port is always published on `127.0.0.1`. Docker's bare
+  `-p 8765:8765` listens on every interface, which would put an agent-written app on
+  your network. There is no flag to change this.
+- **One port, both sides.** No `9000:8765` form, so the readout, `docker ps` and the
+  firewall rule all show the same number.
+- **Under `-Firewall`, the host path only.** The firewall drops every connection the
+  container did not open, which is right for a session that only reaches out and leaves
+  a served page hanging. `-Publish` opens exactly the declared ports, for new connections
+  from the network's gateway, which is the path published traffic takes. Siblings on
+  the project network connect directly rather than through the gateway, so they stay
+  blocked. `verify.ps1` checks all three: the declared port answers this machine, an
+  undeclared published port does not, and a sibling cannot reach it.
+- **Without `-Firewall`, no inbound policy.** The port is still loopback-only from the
+  host, but other containers on the project network can reach it. The readout says so.
+
+What it does not do: it does not authenticate. Any local process, and any web page open
+in your browser, can send requests to the port, so `Host` and `Origin` checks still
+belong in the app, which is agent-written code. Serve from `name.localhost` rather than
+`localhost` so the app does not share cookies with other local servers. The
+devcontainer template does not yet express `-Publish`; it publishes nothing.
+
 ## 3. Governed egress
 
 **The weakest of the four.**

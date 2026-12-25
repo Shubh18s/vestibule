@@ -32,6 +32,22 @@ if [[ -f "$ALLOWLIST_FILE" ]]; then
   done < "$ALLOWLIST_FILE"
 fi
 
+# Ports agent -Publish declared; opened further down. Checked here, before any rule is
+# touched: an entry that is not a port stops the script, so the session never starts
+# under a policy other than the one declared.
+INBOUND_PORTS=()
+if [[ -n "${AGENT_INBOUND_PORTS:-}" ]]; then
+  IFS=',' read -r -a INBOUND_PORTS <<<"$AGENT_INBOUND_PORTS"
+fi
+if (( ${#INBOUND_PORTS[@]} > 0 )); then
+  for port in "${INBOUND_PORTS[@]}"; do
+    if ! [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+      echo "init-firewall: AGENT_INBOUND_PORTS has '$port', which is not a port; nothing started" >&2
+      exit 1
+    fi
+  done
+fi
+
 ipset destroy allowed 2>/dev/null || true
 ipset create allowed hash:ip
 
@@ -57,6 +73,43 @@ iptables -A OUTPUT -p udp --dport 53 -j ACCEPT
 iptables -A OUTPUT -p tcp --dport 53 -j ACCEPT
 
 iptables -A OUTPUT -m set --match-set allowed dst -j ACCEPT
+
+# --- inbound: ports agent -Publish declared --------------------------------------------
+#
+# Everything arriving that the container did not ask for is dropped by the INPUT policy
+# below, which is right for a session that only reaches out and wrong for one serving a
+# page to the host's browser: the request hangs and the app looks broken. agent.ps1 lists
+# the ports it published, always on 127.0.0.1, in AGENT_INBOUND_PORTS, and each is opened
+# here for new connections from the default gateway only.
+#
+# The gateway, because that is the path published traffic takes into the container.
+# Siblings on the project network connect directly, not through it, so they stay blocked.
+# Verified live 2026-12-25 on Docker Desktop with WSL2: verify.ps1's inbound probe saw
+# published traffic arrive from 172.21.0.1, the network's gateway, with this rule in place
+# ("inbound 18765 from 172.21.0.1"). Re-run the probe on any other Docker backend before
+# trusting the rule there.
+#
+# Fails closed. Malformed ports were refused at the top. No default route means no rule:
+# the port stays shut and the summary line says so.
+inbound_state="none"
+if (( ${#INBOUND_PORTS[@]} > 0 )); then
+  # The default route from /proc/net/route: interface, and gateway as little-endian hex.
+  # Read directly because the image has no iproute2.
+  # `|| true`: with no default route, read returns 1 and set -e would end the script
+  # here, skipping the policies below. The empty gw_hex is handled instead.
+  gw_if="" gw_hex=""
+  read -r gw_if gw_hex < <(awk '$2 == "00000000" { print $1, $3; exit }' /proc/net/route) || true
+  if [[ -n "${gw_hex:-}" ]]; then
+    gw="$(printf '%d.%d.%d.%d' "0x${gw_hex:6:2}" "0x${gw_hex:4:2}" "0x${gw_hex:2:2}" "0x${gw_hex:0:2}")"
+    for port in "${INBOUND_PORTS[@]}"; do
+      iptables -A INPUT -i "$gw_if" -p tcp -s "$gw" --dport "$port" \
+               -m conntrack --ctstate NEW -j ACCEPT
+    done
+    inbound_state="$(IFS=','; echo "${INBOUND_PORTS[*]}") from $gw"
+  else
+    inbound_state="closed (no default route, so no host path to allow)"
+  fi
+fi
 
 iptables -P OUTPUT DROP
 iptables -P INPUT  DROP
@@ -88,5 +141,5 @@ else
 fi
 
 # Indented to sit in the table agent.ps1 prints just before it.
-printf '  firewall active: %d domains, %d addresses, IPv6 %s\n' \
-  "${#ALLOWED_DOMAINS[@]}" "$(ipset list allowed | grep -cE '^[0-9]+\.')" "$v6_state"
+printf '  firewall active: %d domains, %d addresses, IPv6 %s, inbound %s\n' \
+  "${#ALLOWED_DOMAINS[@]}" "$(ipset list allowed | grep -cE '^[0-9]+\.')" "$v6_state" "$inbound_state"
