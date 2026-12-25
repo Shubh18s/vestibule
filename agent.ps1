@@ -364,6 +364,38 @@ function ConvertTo-ShellWord {
 }
 
 
+function ConvertTo-AgentPorts {
+    <#
+      The ports -Publish names, as integers in the order given. Each value may be a
+      comma list, and spaces around an entry are ignored.
+
+      Refused: anything outside 1-65535, a leading zero, a host:container pair and a
+      repeat. init-firewall.sh applies the same pattern and stops on a mismatch, so
+      what is refused here could not have started anyway; refusing it here says why
+      before a container exists.
+
+      Pure, so verify.ps1 runs a table through it without docker. Callers wrap the
+      result in @(), since a single port comes back as a scalar.
+    #>
+    param([string[]] $Value)
+    $ports = @()
+    foreach ($v in $Value) {
+        foreach ($t in ("$v" -split ',')) {
+            $s = $t.Trim()
+            # Checked as text before the cast: [int] would accept '08765' and '+80'.
+            if ($s -cnotmatch '^[1-9][0-9]{0,4}\z' -or [int]$s -gt 65535) {
+                throw ("-Publish takes ports from 1 to 65535, the same on both sides. " +
+                       "Got: '$t'. Nothing was started.")
+            }
+            $n = [int]$s
+            if ($ports -contains $n) { throw "-Publish lists port $n twice. Nothing was started." }
+            $ports += $n
+        }
+    }
+    $ports
+}
+
+
 function Get-AgentAllowlistKey {
     <#
       The file name of a project's allowlist: the folder name, so a person can
@@ -714,6 +746,19 @@ function Start-AgentSession {
         # around, which needs no capabilities. See BACKLOG.md, item 9.
         [switch] $Firewall,
 
+        # Publish a container port to this machine, so a browser on the host can reach an
+        # app served from the session. Repeatable, or a comma list:
+        #   agent -Firewall -Publish 8765 claude
+        #
+        # Always bound to 127.0.0.1, never to your network, and that is not configurable:
+        # a LAN bind is a different decision and does not belong behind a flag. Same port
+        # on both sides, so the readout, `docker ps` and the firewall rule show one number.
+        #
+        # Under -Firewall the port is opened for new connections from the host path only,
+        # and siblings on the project network stay blocked. Without it the container has
+        # no inbound policy, so siblings can reach the port too; the readout says which.
+        [string[]] $Publish,
+
         # docker --build-arg. Mainly HARNESSES, which agent CLIs the image contains:
         #   agent -Build -BuildArg "HARNESSES=@anthropic-ai/claude-code opencode-ai"
         [string[]] $BuildArg,
@@ -765,6 +810,16 @@ function Start-AgentSession {
         if ($e -notmatch '^[A-Za-z_][A-Za-z0-9_]*=') {
             throw "-Env entries must be NAME=VALUE. Got: $e"
         }
+    }
+
+    # With no network there is no path in, so a published port would be listed in the
+    # readout while unreachable.
+    $ports = @()
+    if ($Publish) {
+        if ($NoNetwork) {
+            throw "-Publish and -NoNetwork are contradictory: with no network there is no path in. Pick one."
+        }
+        $ports = @(ConvertTo-AgentPorts -Value $Publish)
     }
 
     # Docker volume names allow [a-zA-Z0-9_.-] only; fold anything else.
@@ -930,6 +985,20 @@ function Start-AgentSession {
         $dockerArgs += @('--network', $net)
     }
 
+    # ---- inbound ------------------------------------------------------------------
+    # A published port is a connector like a mount, pointing the other way: from this
+    # machine into the session. Declared here and nowhere else, so the readout below
+    # can derive it from the arguments as it does the mounts.
+    #
+    # 127.0.0.1 always. Docker's bare -p 8765:8765 listens on every interface, which puts
+    # an agent-written app on your network.
+    foreach ($p in $ports) { $dockerArgs += @('-p', "127.0.0.1:${p}:${p}") }
+    # init-firewall.sh opens exactly these, and only from the host path. Without
+    # -Firewall nothing reads it, so it is not passed.
+    if ($Firewall -and $ports.Count -gt 0) {
+        $dockerArgs += @('-e', "AGENT_INBOUND_PORTS=$($ports -join ',')")
+    }
+
     # ---- the mount list ---------------------------------------------------------
     # -Isolated mounts nothing from this machine: no project directory, and equally no
     # login, transcripts or preferences. The cost is a login per isolated session; the
@@ -1092,6 +1161,32 @@ function Start-AgentSession {
         else {
             Write-Host '  egress   open: the full internet' -ForegroundColor Yellow
         }
+
+        # Derived from the -p arguments actually passed, like the mount rows, so this
+        # cannot report a binding the command does not make.
+        $published = for ($i = 0; $i -lt $dockerArgs.Count - 1; $i++) {
+            if ($dockerArgs[$i] -ne '-p') { continue }
+            if ($dockerArgs[$i + 1] -match '^(?<addr>[^:]+):(?<host>\d+):(?<port>\d+)$') {
+                [pscustomobject]@{ Address = $Matches['addr']; HostPort = $Matches['host']; Port = $Matches['port'] }
+            }
+        }
+        $label = '  inbound  '
+        foreach ($pp in $published) {
+            # Red for anything but loopback: the launcher never builds one, so seeing it
+            # means the assembly above is wrong.
+            if ($pp.Address -eq '127.0.0.1') { $where = 'this machine only'; $colour = 'Yellow' }
+            else                             { $where = 'REACHABLE FROM YOUR NETWORK'; $colour = 'Red' }
+            Write-Host "$label$($pp.Address):$($pp.HostPort) -> $($pp.Port), $where" -ForegroundColor $colour
+            $label = '           '
+        }
+        if ($published) {
+            if ($Firewall) {
+                Write-Host '           firewall: new connections from the host path only' -ForegroundColor DarkGray
+            }
+            else {
+                Write-Host "           no firewall: other containers on $net can reach it too" -ForegroundColor Yellow
+            }
+        }
     }
     # Mounting hooks does not run them: a hook fires only when ~/.claude/settings.json
     # declares it, and that file is on the project's home volume rather than in the
@@ -1192,6 +1287,7 @@ function Start-AgentSession {
         image      = $imageId
         network    = if ($NoNetwork) { 'none' } else { $net }
         firewall   = [bool]$Firewall
+        published  = @($ports)
         settings   = $settingsRoot
         # Where-Object first: piping an empty $Env into ForEach-Object still iterates
         # once in PowerShell 5.1, which recorded [""] rather than [].

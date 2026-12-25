@@ -156,6 +156,126 @@ Test-Item "firewall: non-allowlisted address blocked" {
     $fw -match 'DENY_OK'
 } "An address NOT on the allowlist was still reachable. The allowlist is not enforcing."
 
+# Inbound, end to end: the path a browser takes to an app published with -Publish. One
+# container with the firewall applied and two listeners, 18765 declared and 18766 published
+# but not declared, connected to from this machine and from a sibling on the same network.
+#
+# This is also the probe for init-firewall.sh's one assumption: that published traffic
+# arrives from the network's gateway. The listener replies with the peer it saw, so a
+# pass prints the address to record there as "verified live".
+#
+# A reply, not a connect, is the test: Docker's port forwarder accepts the TCP connection
+# on this side whether or not the container answers, so only the reply line proves the
+# packet got through the firewall. A here-string with CR stripped, for the same reason
+# as the firewall probe above: this file may be checked out CRLF, a bash script may not.
+$inScript = @'
+#!/usr/bin/env bash
+if [[ -n "${PROBE_FIREWALL:-}" ]]; then sudo /usr/local/bin/init-firewall.sh || exit 1; fi
+exec python3 -u - <<'PY'
+import socket, threading
+def serve(port):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(('0.0.0.0', port))
+    s.listen()
+    while True:
+        c, a = s.accept()
+        c.sendall(('OK %s\n' % a[0]).encode())
+        c.close()
+for p in (18765, 18766):
+    threading.Thread(target=serve, args=(p,), daemon=True).start()
+print('READY', flush=True)
+threading.Event().wait()
+PY
+'@ -replace "`r", ''
+$inFile = Join-Path ([System.IO.Path]::GetTempPath()) 'vestibule-inbound-probe.sh'
+[System.IO.File]::WriteAllText($inFile, $inScript, (New-Object System.Text.UTF8Encoding($false)))
+
+function Read-ProbeReply([int] $Port) {
+    # One line from 127.0.0.1:$Port, or $null. Timeouts on both steps, because a
+    # blocked packet is dropped, not refused, and would otherwise hang the check.
+    $tc = New-Object System.Net.Sockets.TcpClient
+    try {
+        $ar = $tc.BeginConnect('127.0.0.1', $Port, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne(5000)) { return $null }
+        $tc.EndConnect($ar)
+        $st = $tc.GetStream()
+        $st.ReadTimeout = 5000
+        (New-Object System.IO.StreamReader($st)).ReadLine()
+    }
+    catch { $null }
+    finally { $tc.Close() }
+}
+
+function Wait-ProbeReady([string] $Cid) {
+    # The container's log once the listeners are up, or whatever it said before dying.
+    $log = ''
+    for ($t = 0; $t -lt 20 -and $Cid; $t++) {
+        $log = (docker logs $Cid 2>&1) -join ' '
+        if ($log -match 'READY') { break }
+        Start-Sleep -Seconds 1
+    }
+    $log
+}
+
+$inNet = 'agent-verify-inbound'
+docker network rm $inNet 2>$null | Out-Null
+docker network create $inNet | Out-Null
+$inCid = (docker run -d --rm --network $inNet --cap-add=NET_ADMIN --cap-add=NET_RAW `
+            -e PROBE_FIREWALL=1 -e AGENT_INBOUND_PORTS=18765 `
+            -p 127.0.0.1:18765:18765 -p 127.0.0.1:18766:18766 `
+            -v "${inFile}:/probe.sh:ro" $Image bash /probe.sh)
+$inLog = Wait-ProbeReady $inCid
+$inDeclared   = Read-ProbeReply 18765
+$inUndeclared = Read-ProbeReply 18766
+$inBinds      = @(docker port $inCid 2>$null)
+$inIp         = if ($inCid) { (docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' $inCid) } else { '' }
+$inSibling    = if ($inIp) {
+    (docker run --rm --network $inNet $Image timeout 6 bash -c "exec 3<>/dev/tcp/$inIp/18765 && head -1 <&3" 2>$null) -join ' '
+} else { '' }
+if ($inCid) { docker rm -f $inCid 2>$null | Out-Null }
+
+# Blocked, so the firewall's assumption may be wrong here. Ask the same listener with no
+# firewall which address published traffic really comes from, so the failure carries the
+# number init-firewall.sh needs rather than only a symptom.
+$inOpenPeer = $null
+if (-not ("$inDeclared" -match '^OK ')) {
+    $openCid = (docker run -d --rm --network $inNet -p 127.0.0.1:18765:18765 `
+                  -v "${inFile}:/probe.sh:ro" $Image bash /probe.sh)
+    Wait-ProbeReady $openCid | Out-Null
+    $inOpenPeer = Read-ProbeReply 18765
+    if ($openCid) { docker rm -f $openCid 2>$null | Out-Null }
+}
+docker network rm $inNet 2>$null | Out-Null
+Remove-Item $inFile -ErrorAction SilentlyContinue
+
+$inFwLine = if ($inLog -match 'firewall active: .*?(?= READY|$)') { $Matches[0].Trim() } else { "no firewall line: $inLog" }
+if ($inOpenPeer) { $inFwLine += "; without the firewall the listener saw: $inOpenPeer" }
+
+Test-Item "inbound: declared port answers this machine" {
+    $script:Detail = $inFwLine
+    "$inDeclared" -match '^OK '
+} "A browser could not reach a -Publish port with the firewall on. If the firewall line names a gateway, published traffic arrives from some other address: init-firewall.sh's assumption is wrong on this host."
+
+if ("$inDeclared" -match '^OK (?<peer>\S+)') {
+    Write-Host "      published traffic arrives from $($Matches['peer']); $inFwLine" -ForegroundColor DarkGray
+}
+
+Test-Item "inbound: undeclared port stays shut" {
+    $script:Detail = "reply: $inUndeclared"
+    -not ("$inUndeclared" -match '^OK ')
+} "A published port that -Publish did not declare answered through the firewall."
+
+Test-Item "inbound: sibling container blocked" {
+    $script:Detail = "reply: $inSibling"
+    $inIp -and -not ($inSibling -match 'OK ')
+} "Another container on the project network reached a declared port. Only the host path should."
+
+Test-Item "inbound: published on 127.0.0.1 only" {
+    $script:Detail = $inBinds -join '; '
+    $inBinds.Count -gt 0 -and -not ($inBinds | Where-Object { $_ -notmatch '127\.0\.0\.1:' })
+} "A port was bound beyond loopback, which puts the app on your network."
+
 # -CommandType Function is required: run from the repo directory, a bare
 # `Get-Command agent` resolves to agent.ps1 itself as an ExternalScript and the check
 # passes whether or not the profile was ever wired.
@@ -285,7 +405,9 @@ foreach ($c in @(
     @{ Args = @('-Isolated:', $true);                     Want = 'Isolated=True' },
     @{ Args = @('-Image:tag', 'claude');                  Want = 'Image=tag cmd=claude' },
     @{ Args = @('-Settings:', '-odd');                    Want = 'Settings=-odd' },
-    @{ Args = @('-Firewall:', 'yes');                     Want = 'refused' }
+    @{ Args = @('-Firewall:', 'yes');                     Want = 'refused' },
+    @{ Args = @('-Publish', '8765', 'claude');            Want = 'Publish=8765 cmd=claude' },
+    @{ Args = @('-Publish', '8765', '-Publish', '9000');  Want = 'Publish=8765,9000' }
 )) {
     Test-Item "split: $(@($c.Args | ForEach-Object { @($_) -join ',' }) -join ' ')" {
         try { $r = Split-AgentArgs -Arguments $c.Args } catch { return $c.Want -eq 'refused' }
@@ -311,6 +433,28 @@ foreach ($c in @(
     Test-Item "shell word: [$($c.In.Replace("`n", '\n'))]" {
         (ConvertTo-ShellWord $c.In) -ceq $c.Want
     } "ConvertTo-ShellWord should give: $($c.Want)"
+}
+
+# -Publish values, refused before a container exists. init-firewall.sh applies the same
+# pattern; these keep the two from drifting apart on the launcher's side.
+foreach ($c in @(
+    @{ In = @('8765');          Want = '8765' },
+    @{ In = @('8765,9000');     Want = '8765,9000' },
+    @{ In = @('8765', '9000');  Want = '8765,9000' },
+    @{ In = @('8765, 9000');    Want = '8765,9000' },
+    @{ In = @('65535');         Want = '65535' },
+    @{ In = @('0');             Want = 'refused' },
+    @{ In = @('65536');         Want = 'refused' },
+    @{ In = @('08765');         Want = 'refused' },
+    @{ In = @('+80');           Want = 'refused' },
+    @{ In = @('9000:8765');     Want = 'refused' },
+    @{ In = @('8765', '8765');  Want = 'refused' },
+    @{ In = @('');              Want = 'refused' }
+)) {
+    Test-Item "publish ports: [$($c.In -join '] [')]" {
+        try { $r = @(ConvertTo-AgentPorts -Value $c.In) } catch { return $c.Want -eq 'refused' }
+        ($r -join ',') -ceq $c.Want
+    } "ConvertTo-AgentPorts should give: $($c.Want)"
 }
 
 # The table above builds its arguments by hand. These go through a real plain function,
