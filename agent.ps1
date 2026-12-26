@@ -714,6 +714,41 @@ function Edit-AgentAllowlist {
     Start-Process -FilePath $Editor -ArgumentList "`"$file`""
 }
 
+function Get-AgentUnwiredHooks {
+    <#
+      Names the scripts in <settings>\claude\hooks that managed-settings.json beside them
+      does not run. A missing or unreadable file wires nothing, so every script is named.
+    #>
+    param([Parameter(Mandatory)][string] $SettingsRoot)
+
+    $hookDir = Join-Path $SettingsRoot 'claude\hooks'
+    if (-not (Test-Path -LiteralPath $hookDir -PathType Container)) { return }
+    $scripts = @(Get-ChildItem -LiteralPath $hookDir -File | Where-Object { $_.Extension -ne '.md' })
+
+    $commands = @()
+    $managed  = Join-Path $SettingsRoot 'claude\managed-settings.json'
+    if (Test-Path -LiteralPath $managed -PathType Leaf) {
+        try {
+            $json = Get-Content -LiteralPath $managed -Raw -ErrorAction Stop |
+                    ConvertFrom-Json -ErrorAction Stop
+            if ($json.hooks) {
+                $commands = @(foreach ($event in $json.hooks.PSObject.Properties) {
+                    foreach ($group in $event.Value) {
+                        foreach ($hook in $group.hooks) { $hook.command }
+                    }
+                })
+            }
+        }
+        catch { $commands = @() }
+    }
+
+    foreach ($s in $scripts) {
+        # The whole file name after a slash, so gate.sh is not found inside commit-gate.sh.
+        $pattern = '/' + [regex]::Escape($s.Name) + '(?![\w.-])'
+        if (-not ($commands | Where-Object { $_ -cmatch $pattern })) { $s.Name }
+    }
+}
+
 function Start-AgentSession {
     # The session itself, reached through `agent`, which decides what is a flag and
     # passes the command as -Command. Called directly, the command goes in -Command too:
@@ -1022,11 +1057,18 @@ function Start-AgentSession {
         # and every past project's transcripts.
         if ($settingsRoot) {
             $carried = 0
+            # managed-settings.json is what wires the hooks. It goes to /etc rather than
+            # ~/.claude/settings.json, which is on the home volume and holds per-project
+            # choices such as the model. Managed settings also outrank that file, so a
+            # session cannot unwire its own gate by editing it.
+            # Verified live 2026-12-26 on 2.1.358: mounted read-only from a Windows bind,
+            # with no hooks in the home settings, it blocked a dry-run commit.
             foreach ($m in @(
                 @('claude\CLAUDE.md', '/home/dev/.claude/CLAUDE.md'),
                 @('claude\commands',  '/home/dev/.claude/commands'),
                 @('claude\skills',    '/home/dev/.claude/skills'),
                 @('claude\hooks',     '/home/dev/.claude/hooks'),
+                @('claude\managed-settings.json', '/etc/claude-code/managed-settings.json'),
                 @('tmux.conf',        '/home/dev/.tmux.conf')
             )) {
                 $src = Join-Path $settingsRoot $m[0]
@@ -1038,7 +1080,8 @@ function Start-AgentSession {
             if ($carried -eq 0) {
                 Write-Warning ("$settingsRoot holds none of the paths agent looks for, so " +
                                "nothing was carried in. Expected claude\CLAUDE.md, " +
-                               "claude\commands, claude\skills, claude\hooks or tmux.conf.")
+                               "claude\commands, claude\skills, claude\hooks, " +
+                               "claude\managed-settings.json or tmux.conf.")
             }
         }
         else {
@@ -1188,20 +1231,17 @@ function Start-AgentSession {
             }
         }
     }
-    # Mounting hooks does not run them: a hook fires only when ~/.claude/settings.json
-    # declares it, and that file is on the project's home volume rather than in the
-    # settings directory, so this cannot check whether it is wired -- only that there is
-    # something to wire. Hence "if you have not", which costs one redundant line per
-    # session for anyone already set up. The alternative is a hook that is present,
-    # executable and never invoked, which is the failure this whole file exists to catch.
-    if ($settingsRoot) {
-        $hookDir = Join-Path $settingsRoot 'claude\hooks'
-        if ((Test-Path -PathType Container $hookDir) -and
-            (Get-ChildItem -Path $hookDir -File -ErrorAction SilentlyContinue)) {
+    # Mounting hooks does not run them: a hook fires only when a settings file declares it.
+    # managed-settings.json is that file. One wired by hand in ~/.claude/settings.json is
+    # out of sight on the home volume, so this may name a hook that does run. The
+    # alternative is a hook that is present, executable and never invoked.
+    if ($settingsRoot -and -not $Isolated) {
+        $unwired = @(Get-AgentUnwiredHooks -SettingsRoot $settingsRoot)
+        if ($unwired.Count -gt 0) {
             # A row in the table rather than a warning, which would break it in two.
-            $example = & $short (Join-Path $Global:VestibuleRoot 'template\settings\claude\settings.json.example')
-            Write-Host '  hooks    mounted, but they run only once ~/.claude/settings.json lists them,' -ForegroundColor Yellow
-            Write-Host '           once per project. Copy its "hooks" section in from:' -ForegroundColor Yellow
+            $example = & $short (Join-Path $Global:VestibuleRoot 'template\settings\claude\managed-settings.json.example')
+            Write-Host "  hooks    mounted but not wired: $($unwired -join ', ')" -ForegroundColor Yellow
+            Write-Host '           List them in claude\managed-settings.json in your settings. Example:' -ForegroundColor Yellow
             Write-Host "           $example" -ForegroundColor Yellow
         }
     }

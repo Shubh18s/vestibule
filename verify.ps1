@@ -300,6 +300,12 @@ if ($settingsDir -and (Test-Path -PathType Container (Join-Path $settingsDir 'cl
         Write-Host "  (no hook scripts in $settingsDir\claude\hooks)" -ForegroundColor DarkGray
     }
 }
+$managedFile = if ($settingsDir) { Join-Path $settingsDir 'claude\managed-settings.json' }
+if ($managedFile -and (Test-Path -PathType Leaf -LiteralPath $managedFile)) {
+    Test-Item "managed-settings.json is valid JSON" {
+        [bool](Get-Content -LiteralPath $managedFile -Raw | ConvertFrom-Json -ErrorAction Stop)
+    } "$managedFile does not parse, so the hooks it lists cannot be relied on to run."
+}
 
 Test-Item "'agent' command is loaded" {
     [bool](Get-Command agent -CommandType Function -ErrorAction SilentlyContinue)
@@ -467,6 +473,30 @@ Test-Item "colon form through a plain function" {
     ($r['Firewall'] -eq $false) -and ($r['Image'] -ceq 'tag') -and
         (($r['Command'] -join '|') -ceq 'claude|-p|two words')
 } "Split-AgentArgs should read -Firewall:`$false and -Image:tag as typed at a prompt."
+
+# Which mounted hooks the readout reports as unwired. A hook that is present and never
+# invoked looks installed, so a miss here hides exactly the failure it exists to show.
+$hkRoot = Join-Path ([System.IO.Path]::GetTempPath()) "vestibule-hooks-$([guid]::NewGuid())"
+New-Item -ItemType Directory -Force -Path (Join-Path $hkRoot 'claude\hooks') | Out-Null
+foreach ($n in 'gate.sh', 'commit-gate.sh', 'README.md') {
+    Set-Content -LiteralPath (Join-Path $hkRoot "claude\hooks\$n") -Value 'x'
+}
+$hkOne = '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"$HOME/.claude/hooks/commit-gate.sh"}]}]}}'
+foreach ($c in @(
+    @{ Name = 'no managed file';    Json = $null;                Want = 'commit-gate.sh,gate.sh' },
+    @{ Name = 'one of two listed';  Json = $hkOne;               Want = 'gate.sh' },
+    @{ Name = 'no hooks block';     Json = '{"model":"opus"}';   Want = 'commit-gate.sh,gate.sh' },
+    @{ Name = 'broken JSON';        Json = '{"hooks":';          Want = 'commit-gate.sh,gate.sh' }
+)) {
+    Test-Item "unwired hooks: $($c.Name)" {
+        $f = Join-Path $hkRoot 'claude\managed-settings.json'
+        if ($null -ne $c.Json) { Set-Content -LiteralPath $f -Value $c.Json }
+        $r = (@(Get-AgentUnwiredHooks -SettingsRoot $hkRoot) | Sort-Object) -join ','
+        $script:Detail = "got: $r"
+        $r -ceq $c.Want
+    } "Get-AgentUnwiredHooks should give: $($c.Want)"
+}
+Remove-Item -LiteralPath $hkRoot -Recurse -Force -ErrorAction SilentlyContinue
 
 # The allowlist's file name. Case and a trailing separator must not change it, or one
 # project would quietly lose its list; the same folder name in two places must, or two
