@@ -58,7 +58,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.8.13@sha256:4de5495181a281bc744845b9579acf7b2
 ENV UV_PROJECT_ENVIRONMENT=/home/dev/.venv
 
 # Which harnesses the image contains. Space-separated npm packages:
-#   agent -Build -BuildArg "HARNESSES=@anthropic-ai/claude-code@2.1.316 opencode-ai"
+#   agent -Build -BuildArg "HARNESSES=@anthropic-ai/claude-code@2.1.358 opencode-ai"
 #
 # Installed as root so the agent cannot update itself, and so `docker history` shows
 # exactly what went in. That matters: harnesses have shipped RCE bugs.
@@ -78,7 +78,7 @@ ENV UV_PROJECT_ENVIRONMENT=/home/dev/.venv
 #
 # Under -Firewall a harness reaches only what its project's allowlist names, so one
 # using another provider needs that host added there (Edit-AgentAllowlist).
-ARG HARNESSES="@anthropic-ai/claude-code@2.1.316"
+ARG HARNESSES="@anthropic-ai/claude-code@2.1.358"
 RUN npm install -g ${HARNESSES} && npm cache clean --force
 
 COPY init-firewall.sh /usr/local/bin/init-firewall.sh
