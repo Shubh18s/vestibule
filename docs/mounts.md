@@ -28,6 +28,7 @@ apply to every posture including ones they were never reviewed against.
     claude\commands\ ----------- bind  ro ------> /home/dev/.claude/commands    [r]
     claude\skills\ ------------- bind  ro ------> /home/dev/.claude/skills      [r]
     claude\hooks\ -------------- bind  ro ------> /home/dev/.claude/hooks       [r]
+    claude\managed-settings.json bind ro ------> /etc/claude-code/managed-settings.json [r]
     tmux.conf ------------------ bind  ro ------> /home/dev/.tmux.conf          [r]
 
   %LOCALAPPDATA%\vestibule\
@@ -79,6 +80,7 @@ owned by root and the session runs as `dev`.
 | `/home/dev/.cache/uv` | rw | yes, in the volume | **shared by every project** |
 | `/home/dev/.claude/CLAUDE.md` | ro | n/a | cannot be written |
 | `~/.claude/{commands,skills,hooks}` | ro | n/a | cannot be written |
+| `/etc/claude-code/managed-settings.json` | ro | n/a | cannot be written |
 | `/home/dev/.vestibule/outbox` | rw | yes | **reaches the host filesystem** |
 | root-owned image paths | n/a | n/a | cannot be written |
 | everything else | rw | no, `--rm` discards it | no |

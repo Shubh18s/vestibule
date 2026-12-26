@@ -15,6 +15,8 @@ claude\CLAUDE.md   ->  ~/.claude/CLAUDE.md     read-only
 claude\commands\   ->  ~/.claude/commands/     read-only
 claude\skills\     ->  ~/.claude/skills/       read-only
 claude\hooks\      ->  ~/.claude/hooks/        read-only
+claude\managed-settings.json
+                   ->  /etc/claude-code/managed-settings.json   read-only
 tmux.conf          ->  ~/.tmux.conf            read-only
 ```
 
@@ -44,11 +46,17 @@ which is mounted read-write for that purpose. Fold the good ones in later.
 
 ## Two things that will bite you
 
-**Hooks are mounted, not wired.** A hook runs only when `~/.claude/settings.json` lists
-it, and that file lives on each project's home volume rather than here, because it also
-holds per-project choices such as the model. Until you copy the `"hooks"` section of
-`claude/settings.json.example` into it, once per project, a mounted hook is present,
-executable and never invoked. The session's readout reminds you while hooks are mounted.
+**A hook runs only if `claude/managed-settings.json` lists it.** A script in `hooks/` that
+nothing lists is present, executable and never invoked. Rename
+`claude/managed-settings.json.example` to `managed-settings.json` and list each script
+there; it then applies in every project. The session's readout names any script it misses.
+
+It is mounted as Claude Code's managed settings, which outrank the `~/.claude/settings.json`
+on each project's home volume. Keep it to hooks: a model or theme set here would override
+every project's own choice.
+
+To confirm a gate is live, ask a session to run the command it blocks. Piping JSON into the
+script tests the script, not the wiring.
 
 **Commit `.gitattributes` before anything else.** A `.sh` file checked out with CRLF on
 Windows makes the kernel look for an interpreter named `bash\r`; the hook then exits 127

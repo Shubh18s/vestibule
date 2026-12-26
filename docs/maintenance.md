@@ -83,5 +83,5 @@ agent -Build
 | `image/tmux.conf` | Installed to `/etc/tmux.conf`. Minimal on purpose; layer yours via `~/.tmux.conf` |
 | `template/` | Copied into a project as `.devcontainer/` |
 | `template/allowlist-groups.txt` | The groups the firewall's first-run menu offers |
-| `template/settings/` | Skeleton for `-Settings`: layout, a stub `CLAUDE.md`, `.gitattributes`, and the `settings.json` hooks block |
+| `template/settings/` | Skeleton for `-Settings`: layout, a stub `CLAUDE.md`, `.gitattributes`, and an example `managed-settings.json` that wires hooks |
 | `docs/` | Usage reference, mounts, design, this page |
